@@ -1,0 +1,360 @@
+"""
+التحكم بطائرة درون افتراضية بإيماءات اليد + لوحة المفاتيح (لابتوب)
+التثبيت:  pip install mediapipe opencv-python numpy
+التشغيل:  python gesture_drone.py
+
+التحكم بلوحة المفاتيح (يعمل كبديل أو عند عدم وجود كاميرا):
+  T : إقلاع (TAKEOFF)     |  L : هبوط (LAND)
+  W : صعود (UP)           |  S : هبوط تدريجي (DOWN)
+  الأسهم: تحريك يمين/يسار/أمام/خلف
+  R : إعادة الضبط         |  Q : خروج
+"""
+import math
+import time
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
+MODEL_PATH = (
+    Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+) / "hand_landmarker.task"
+
+SIM_W, SIM_H = 780, 600   # عرض وارتفاع نافذة المحاكاة (مع لوحة جانبية)
+ARENA_W = 580             # عرض ساحة الطيران
+STABLE_FRAMES = 4         # عدد الإطارات المتتالية لاعتماد الإيماءة
+
+# روابط توصيل مفاصل اليد الـ 21
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),        # الإبهام
+    (0, 5), (5, 6), (6, 7), (7, 8),        # السبابة
+    (5, 9), (9, 10), (10, 11), (11, 12),   # الوسطى
+    (9, 13), (13, 14), (14, 15), (15, 16), # البنصر
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),  # الخنصر
+]
+
+
+# ---------- 1) التعرف المحسّن على الإيماءة ----------
+def classify(pts):
+    """pts: مصفوفة 21×2 لنقاط اليد بالبكسل. ترجع اسم الأمر."""
+    def dist(a, b):
+        return float(np.linalg.norm(pts[a] - pts[b]))
+
+    # الإصبع مفرود إذا كان طرفه أبعد عن الرسغ من مفصله الأوسط بنسبة واضحة
+    index, middle, ring, pinky = [
+        dist(tip, 0) > dist(tip - 2, 0) * 1.12 for tip in (8, 12, 16, 20)
+    ]
+    count = sum((index, middle, ring, pinky))
+
+    if count == 4:
+        return "HOVER"  # كف مفتوح
+
+    if count == 0:
+        thumb_ext = dist(4, 17) > dist(3, 17) * 1.05
+        thumb_up = pts[4][1] < pts[2][1] and pts[4][1] < pts[5][1]
+        return "TAKEOFF" if (thumb_ext and thumb_up) else "LAND"
+
+    if index and middle and ring and not pinky:
+        return "DOWN"   # ثلاثة أصابع فقط
+
+    if index and middle and not ring and not pinky:
+        return "UP"     # إصبعان فقط
+
+    if index and not middle and not ring and not pinky:
+        dx, dy = pts[8] - pts[5]
+        if abs(dx) > abs(dy):
+            return "RIGHT" if dx > 0 else "LEFT"
+        return "FORWARD" if dy < 0 else "BACK"
+
+    return "HOVER"
+
+
+def draw_hand(frame, pts):
+    """رسم خطوط ومفاصل اليد على صورة الكاميرا."""
+    for a, b in HAND_CONNECTIONS:
+        pa = (int(pts[a][0]), int(pts[a][1]))
+        pb = (int(pts[b][0]), int(pts[b][1]))
+        cv2.line(frame, pa, pb, (255, 200, 0), 2)
+    for i, p in enumerate(pts):
+        color = (0, 0, 255) if i in (4, 8, 12, 16, 20) else (0, 255, 0)
+        cv2.circle(frame, (int(p[0]), int(p[1])), 4, color, -1)
+
+
+# ---------- 2) محاكاة الطائرة المطوّرة ----------
+class Drone:
+    SPEED = 180.0     # بكسل/ثانية
+    CLIMB = 1.2       # متر/ثانية
+    MAX_ALT = 5.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.x = ARENA_W / 2
+        self.y = SIM_H / 2
+        self.alt = 0.0
+        self.target = 0.0
+        self.flying = False
+        self.trail = deque(maxlen=120)
+        self.spin = 0.0
+        self.heading = (0, -1)  # اتجاه مقدمة الدرون
+
+    def update(self, cmd, dt):
+        if cmd == "TAKEOFF" and not self.flying:
+            self.flying = True
+            self.target = 1.5
+        elif cmd == "LAND":
+            self.target = 0.0
+
+        if self.flying:
+            if cmd == "UP":
+                self.target = min(self.MAX_ALT, self.target + self.CLIMB * dt)
+            elif cmd == "DOWN":
+                self.target = max(0.4, self.target - self.CLIMB * dt)
+
+            moves = {
+                "LEFT": (-1, 0), "RIGHT": (1, 0),
+                "FORWARD": (0, -1), "BACK": (0, 1),
+            }
+            mx, my = moves.get(cmd, (0, 0))
+            if (mx, my) != (0, 0):
+                self.heading = (mx, my)
+
+            self.x = float(np.clip(self.x + mx * self.SPEED * dt, 40, ARENA_W - 40))
+            self.y = float(np.clip(self.y + my * self.SPEED * dt, 60, SIM_H - 40))
+
+            step = self.CLIMB * dt
+            self.alt += float(np.clip(self.target - self.alt, -step, step))
+            if self.target == 0.0 and self.alt <= 0.02:
+                self.alt = 0.0
+                self.flying = False
+
+            self.spin += (18 + self.alt * 4) * dt
+            if not self.trail or math.hypot(self.x - self.trail[-1][0],
+                                           self.y - self.trail[-1][1]) > 3:
+                self.trail.append((int(self.x), int(self.y)))
+
+    def draw(self, cmd, source_label, stability=1.0):
+        img = np.full((SIM_H, SIM_W, 3), 26, np.uint8)
+
+        # شبكة الساحة
+        for i in range(0, ARENA_W + 1, 50):
+            cv2.line(img, (i, 0), (i, SIM_H), (48, 48, 48), 1)
+        for j in range(0, SIM_H + 1, 50):
+            cv2.line(img, (0, j), (ARENA_W, j), (48, 48, 48), 1)
+
+        # رسم المسار بتدرج لوني
+        pts = list(self.trail)
+        for i in range(1, len(pts)):
+            ratio = i / len(pts)
+            color = (int(200 * ratio), int(150 * ratio), 0)
+            cv2.line(img, pts[i - 1], pts[i], color, 2)
+
+        # رسم الدرون والظل
+        scale = 1.0 + self.alt * 0.2
+        x, y = int(self.x), int(self.y)
+        arm = int(24 * scale)
+        shadow = int(self.alt * 12)
+        cv2.circle(img, (x + shadow, y + shadow), int(16 + self.alt * 2), (10, 10, 10), -1)
+
+        for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+            end = (x + sx * arm, y + sy * arm)
+            cv2.line(img, (x, y), end, (200, 200, 200), 3)
+            cv2.circle(img, end, int(12 * scale), (0, 200, 255), 1)
+            bx = int(math.cos(self.spin) * 11 * scale)
+            by = int(math.sin(self.spin) * 11 * scale)
+            cv2.line(img, (end[0] - bx, end[1] - by),
+                     (end[0] + bx, end[1] + by), (0, 200, 255), 2)
+
+        # جسم الدرون ومؤشر اتجاه المقدمة
+        body_color = (0, 230, 100) if self.flying else (0, 70, 255)
+        cv2.circle(img, (x, y), int(9 * scale), body_color, -1)
+        nose = (x + int(self.heading[0] * 18 * scale),
+                y + int(self.heading[1] * 18 * scale))
+        cv2.arrowedLine(img, (x, y), nose, (255, 255, 255), 2, tipLength=0.45)
+
+        # شريط الحالة العلوي
+        status = "FLYING" if self.flying else "LANDED"
+        cv2.putText(img, f"CMD: {cmd}  |  ALT: {self.alt:.1f}m  |  {status}",
+                    (12, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        cv2.putText(img, f"Input: {source_label}", (12, 54),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 180, 180), 1)
+
+        # اللوحة الجانبية (الارتفاع + دليل الإيماءات)
+        cv2.rectangle(img, (ARENA_W, 0), (SIM_W, SIM_H), (36, 36, 40), -1)
+        cv2.line(img, (ARENA_W, 0), (ARENA_W, SIM_H), (90, 90, 90), 2)
+
+        # مؤشر الارتفاع
+        cv2.putText(img, "ALT", (ARENA_W + 18, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (220, 220, 220), 1)
+        cv2.rectangle(img, (ARENA_W + 22, 50), (ARENA_W + 46, 290), (160, 160, 160), 1)
+        top = int(290 - (self.alt / self.MAX_ALT) * 240)
+        cv2.rectangle(img, (ARENA_W + 23, top), (ARENA_W + 45, 290), (0, 230, 100), -1)
+
+        # مؤشر استقرار الإيماءة
+        cv2.putText(img, "LOCK", (ARENA_W + 14, 325),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
+        cv2.rectangle(img, (ARENA_W + 15, 333), (SIM_W - 15, 345), (120, 120, 120), 1)
+        fill_w = int((SIM_W - ARENA_W - 32) * stability)
+        cv2.rectangle(img, (ARENA_W + 16, 334), (ARENA_W + 16 + fill_w, 344),
+                      (0, 220, 255), -1)
+
+        # دليل سريع
+        guide = [
+            "GESTURES:",
+            "Thumb Up: TAKEOFF",
+            "Fist:     LAND",
+            "Open Hand:HOVER",
+            "2 Fingers:UP",
+            "3 Fingers:DOWN",
+            "Index:    MOVE",
+            "",
+            "KEYS:",
+            "T/L: TO/LAND",
+            "W/S: UP/DOWN",
+            "Arrows: MOVE",
+            "R: RESET | Q: QUIT",
+        ]
+        y_off = 375
+        for line in guide:
+            color = (0, 220, 255) if line.endswith(":") else (210, 210, 210)
+            cv2.putText(img, line, (ARENA_W + 12, y_off),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
+            y_off += 17
+
+        return img
+
+
+# ---------- 3) الحلقة الرئيسية ----------
+def read_key_command(key):
+    if key in (ord("t"), ord("T")):
+        return "TAKEOFF"
+    if key in (ord("l"), ord("L")):
+        return "LAND"
+    if key in (ord("w"), ord("W")):
+        return "UP"
+    if key in (ord("s"), ord("S")):
+        return "DOWN"
+    # رموز الأسهم الشائعة في Windows / Linux / macOS
+    if key in (82, 2490368, 0, 63232):
+        return "FORWARD"
+    if key in (84, 2621440, 1, 63233):
+        return "BACK"
+    if key in (81, 2424832, 2, 63234):
+        return "LEFT"
+    if key in (83, 2555904, 3, 63235):
+        return "RIGHT"
+    return None
+
+
+def open_camera():
+    for idx in (0, 1, 2):
+        cap = cv2.VideoCapture(idx)
+        if cap.isOpened():
+            return cap
+        cap.release()
+    return None
+
+
+def main():
+    cap = open_camera()
+    use_camera = cap is not None
+    detector = None
+    mp = None
+
+    if use_camera:
+        import mediapipe as mp_mod
+        from mediapipe.tasks import python
+        from mediapipe.tasks.python import vision
+
+        mp = mp_mod
+        if not MODEL_PATH.exists():
+            print("جاري تحميل نموذج اليد (مرة واحدة)...")
+            MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+
+        options = vision.HandLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_buffer=MODEL_PATH.read_bytes()),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
+        )
+        detector = vision.HandLandmarker.create_from_options(options)
+    else:
+        print("تنبيه: تعذر فتح الكاميرا — تم تفعيل وضع لوحة المفاتيح تلقائياً.")
+
+    drone = Drone()
+    history = deque(maxlen=STABLE_FRAMES)
+    command = "HOVER"
+    start = last = time.monotonic()
+    last_ms = -1
+
+    try:
+        while True:
+            now = time.monotonic()
+            dt, last = min(now - last, 0.1), now
+            source_label = "Keyboard"
+            stability = 1.0
+
+            if use_camera:
+                ok, frame = cap.read()
+                if ok:
+                    frame = cv2.flip(frame, 1)
+                    h, w = frame.shape[:2]
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    last_ms = max(last_ms + 1, int((now - start) * 1000))
+                    result = detector.detect_for_video(image, last_ms)
+
+                    if result.hand_landmarks:
+                        pts = np.array([(p.x * w, p.y * h)
+                                        for p in result.hand_landmarks[0]])
+                        draw_hand(frame, pts)
+                        raw_cmd = classify(pts)
+                        history.append(raw_cmd)
+                        same = sum(1 for c in history if c == raw_cmd)
+                        stability = same / STABLE_FRAMES
+                        if len(history) == STABLE_FRAMES and len(set(history)) == 1:
+                            command = raw_cmd
+                        source_label = "Camera (Hand)"
+                    else:
+                        history.clear()
+                        command = "HOVER"
+                        stability = 0.0
+                        source_label = "Camera (No Hand)"
+
+                    cv2.putText(frame, command, (12, 42),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 255, 255), 3)
+                    cv2.imshow("Camera", frame)
+
+            key = cv2.waitKeyEx(1)
+            if key in (ord("q"), ord("Q")):
+                break
+            if key in (ord("r"), ord("R")):
+                drone.reset()
+                command = "HOVER"
+                history.clear()
+            else:
+                kcmd = read_key_command(key)
+                if kcmd:
+                    command = kcmd
+                    source_label = "Keyboard"
+                    stability = 1.0
+
+            drone.update(command, dt)
+            cv2.imshow("Drone Simulator", drone.draw(command, source_label, stability))
+    finally:
+        if detector is not None:
+            detector.close()
+        if cap is not None:
+            cap.release()
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
